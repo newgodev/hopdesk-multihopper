@@ -7,6 +7,7 @@ import type {
   HopLibraryResponse,
   MultiHopperApiErrorBody,
   MultiHopperEnv,
+  MultiHopperWebhookEndpoint,
   RouteTemplate,
   V1ConfirmBroadcastRequest,
   V1CreateTransferRequest,
@@ -79,7 +80,10 @@ export function resolveServerApiKey(
   if (envSpecific?.trim()) {
     return envSpecific.trim();
   }
-  if (process.env.MULTIHOPPER_API_KEY?.trim()) {
+  // Never leak a single-key fallback across environments (devnet vs mainnet keys are cluster-bound).
+  const defaultEnv: MultiHopperEnv =
+    process.env.MULTIHOPPER_ENV === "mainnet" ? "mainnet" : "devnet";
+  if (env === defaultEnv && process.env.MULTIHOPPER_API_KEY?.trim()) {
     return process.env.MULTIHOPPER_API_KEY.trim();
   }
   return null;
@@ -296,6 +300,14 @@ export class MultiHopperClient {
     });
   }
 
+  public getTransferV1ByExternalId(externalId: string): Promise<V1Transfer> {
+    return this.request<V1Transfer>({
+      version: "v1",
+      method: "GET",
+      path: `/transfers/by-external/${encodeURIComponent(externalId)}`,
+    });
+  }
+
   public listTransfersV1(params?: {
     status?: string;
     fromDate?: string;
@@ -366,6 +378,16 @@ export class MultiHopperClient {
     });
   }
 
+  public getRouteTemplate(
+    templateId: number | string
+  ): Promise<RouteTemplate> {
+    return this.request<RouteTemplate>({
+      version: "v1",
+      method: "GET",
+      path: `/route-templates/${encodeURIComponent(String(templateId))}`,
+    });
+  }
+
   public deleteRouteTemplate(
     templateId: number | string
   ): Promise<{ deleted: boolean }> {
@@ -373,6 +395,39 @@ export class MultiHopperClient {
       version: "v1",
       method: "DELETE",
       path: `/route-templates/${encodeURIComponent(String(templateId))}`,
+    });
+  }
+
+  public listWebhooks(): Promise<{ items: MultiHopperWebhookEndpoint[] }> {
+    return this.request<{ items: MultiHopperWebhookEndpoint[] }>({
+      version: "v1",
+      method: "GET",
+      path: "/webhooks",
+    });
+  }
+
+  public registerWebhook(
+    payload: { url: string; events?: string[] },
+    idempotencyKey?: string
+  ): Promise<MultiHopperWebhookEndpoint> {
+    return this.request<MultiHopperWebhookEndpoint>({
+      version: "v1",
+      method: "POST",
+      path: "/webhooks",
+      body: payload,
+      idempotencyKey,
+    });
+  }
+
+  public deleteWebhook(
+    endpointId: number | string,
+    idempotencyKey?: string
+  ): Promise<{ deleted: boolean }> {
+    return this.request<{ deleted: boolean }>({
+      version: "v1",
+      method: "DELETE",
+      path: `/webhooks/${encodeURIComponent(String(endpointId))}`,
+      idempotencyKey,
     });
   }
 

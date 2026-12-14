@@ -13,6 +13,53 @@ export interface ResolvedRequestContext {
   keySource: "session" | "server" | "none";
 }
 
+export class BadRequestError extends Error {
+  public readonly code: string;
+
+  constructor(message: string, code = "BAD_REQUEST") {
+    super(message);
+    this.name = "BadRequestError";
+    this.code = code;
+  }
+}
+
+export async function parseJsonObject(
+  request: NextRequest
+): Promise<Record<string, unknown>> {
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch (error) {
+    throw new BadRequestError(
+      `Malformed JSON request body: ${
+        error instanceof Error ? error.message : "invalid JSON"
+      }`
+    );
+  }
+
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new BadRequestError("Request body must be a JSON object.");
+  }
+
+  return raw as Record<string, unknown>;
+}
+
+export function parseSafeIntParam(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  if (raw === null || raw.trim() === "") {
+    return fallback;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
 export function resolveRequestContext(
   request: NextRequest,
   bodyEnv?: string | null
@@ -59,6 +106,18 @@ export function createClientOrError(
 }
 
 export function handleApiError(error: unknown): NextResponse {
+  if (error instanceof BadRequestError) {
+    return NextResponse.json(
+      {
+        error: {
+          code: error.code,
+          message: error.message,
+        },
+      },
+      { status: 400 }
+    );
+  }
+
   if (error instanceof MultiHopperApiError) {
     const headers: Record<string, string> = {};
     if (error.retryAfterSeconds !== undefined) {

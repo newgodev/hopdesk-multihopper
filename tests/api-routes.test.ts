@@ -3,6 +3,11 @@ import { NextRequest } from "next/server";
 import { GET as healthGet } from "@/app/api/health/route";
 import { POST as estimatePost } from "@/app/api/multihopper/estimate/route";
 import { POST as createV1Post } from "@/app/api/multihopper/transfers/route";
+import { POST as createV2Post } from "@/app/api/multihopper/v2/transfers/route";
+import { POST as confirmBroadcastPost } from "@/app/api/multihopper/transfers/[id]/confirm-broadcast/route";
+import { POST as routeTemplatesPost } from "@/app/api/multihopper/route-templates/route";
+import { PATCH as routeTemplatePatch } from "@/app/api/multihopper/route-templates/[id]/route";
+import { POST as registerWebhookPost } from "@/app/api/multihopper/webhooks/route";
 import { GET as hopLibraryGet } from "@/app/api/multihopper/hop-library/route";
 import {
   GET as webhookGet,
@@ -161,8 +166,117 @@ describe("Next.js API Route Handlers integration", () => {
     expect(okData.received).toBe(true);
     expect(okData.event).toBe("solana_transfer.delivered");
 
+    expect(okData.source).toBe("local_sandbox");
+
     const listRes = await webhookGet();
     const listData = await listRes.json();
     expect(listData.events).toHaveLength(1);
+    expect(listData.events[0].source).toBe("local_sandbox");
+
+    // Valid HMAC over JSON "null" must return 400 INVALID_JSON (never 500)
+    const nullSig = signWebhookPayload("null", secret);
+    const nullPayloadReq = new NextRequest(
+      "http://localhost:3000/api/webhooks/multihopper",
+      {
+        method: "POST",
+        headers: {
+          "x-multihopper-signature": nullSig,
+          "x-hopdesk-test-secret": secret,
+        },
+        body: "null",
+      }
+    );
+    const nullPayloadRes = await webhookPost(nullPayloadReq);
+    expect(nullPayloadRes.status).toBe(400);
+    expect((await nullPayloadRes.json()).error.code).toBe("INVALID_JSON");
+  });
+
+  it("rejects zero amountRaw, conflicting route+hops, devnet bundles (MH_019), and JSON null bodies with 400 instead of 500", async () => {
+    const zeroAmtReq = new NextRequest("http://localhost:3000/api/multihopper/estimate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tokenMint: SOLANA_NATIVE_MINT,
+        amountRaw: "0",
+        hops: 3,
+      }),
+    });
+    expect((await estimatePost(zeroAmtReq)).status).toBe(400);
+
+    const conflictReq = new NextRequest("http://localhost:3000/api/multihopper/estimate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        env: "mainnet",
+        tokenMint: SOLANA_NATIVE_MINT,
+        amountRaw: "1000000000",
+        hops: 3,
+        route: {
+          hops: [
+            { bundle: "cex", waitSeconds: 60 },
+            { bundle: "dex", waitSeconds: 60 },
+          ],
+        },
+      }),
+    });
+    expect((await estimatePost(conflictReq)).status).toBe(400);
+
+    const devnetBundleReq = new NextRequest("http://localhost:3000/api/multihopper/estimate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        env: "devnet",
+        tokenMint: SOLANA_NATIVE_MINT,
+        amountRaw: "1000000000",
+        route: {
+          hops: [
+            { bundle: "cex", waitSeconds: 60 },
+            { bundle: "dex", waitSeconds: 60 },
+          ],
+        },
+      }),
+    });
+    const devnetBundleRes = await estimatePost(devnetBundleReq);
+    expect(devnetBundleRes.status).toBe(400);
+    expect((await devnetBundleRes.json()).error.code).toBe("MH_019");
+
+    // Non-object JSON bodies (null) must return 400 across all mutation endpoints
+    const makeNullReq = (url: string, method = "POST") =>
+      new NextRequest(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: "null",
+      });
+
+    expect((await createV1Post(makeNullReq("http://localhost:3000/api/multihopper/transfers"))).status).toBe(400);
+    expect((await createV2Post(makeNullReq("http://localhost:3000/api/multihopper/v2/transfers"))).status).toBe(400);
+    expect((await routeTemplatesPost(makeNullReq("http://localhost:3000/api/multihopper/route-templates"))).status).toBe(400);
+    expect(
+      (
+        await routeTemplatePatch(
+          makeNullReq("http://localhost:3000/api/multihopper/route-templates/1", "PATCH"),
+          { params: Promise.resolve({ id: "1" }) }
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await confirmBroadcastPost(
+          makeNullReq("http://localhost:3000/api/multihopper/transfers/1/confirm-broadcast"),
+          { params: Promise.resolve({ id: "1" }) }
+        )
+      ).status
+    ).toBe(400);
+
+    // Non-HTTPS webhook URL must be rejected with 400 when an API key is supplied
+    const httpWhReq = new NextRequest("http://localhost:3000/api/multihopper/webhooks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-mh-session-key": "mh_test_dummy",
+      },
+      body: JSON.stringify({ url: "http://insecure.example.com/hook" }),
+    });
+    expect((await registerWebhookPost(httpWhReq)).status).toBe(400);
   });
 });

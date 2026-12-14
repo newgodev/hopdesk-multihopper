@@ -130,6 +130,38 @@ describe("Custom route MH_018 / MH_019 validation", () => {
     expect(res.valid).toBe(false);
     expect(res.errors.some((e) => e.includes("30 days"))).toBe(true);
   });
+
+  it("rejects off-curve PDA or sender-equal recipientWallet in single-recipient custom routes", () => {
+    const [pda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("vault"), Buffer.from([9])],
+      new PublicKey(MULTIHOPPER_PROGRAMS.orchestrator)
+    );
+    const pdaRecipientRes = validateCustomRoute({
+      hops: [
+        { wallet: hop1, waitSeconds: 60 },
+        { wallet: hop2, waitSeconds: 60 },
+      ],
+      mode: "single",
+      env: "devnet",
+      sourceOwner: sender,
+      recipientWallet: pda.toBase58(),
+    });
+    expect(pdaRecipientRes.valid).toBe(false);
+    expect(pdaRecipientRes.errors.some((e) => e.includes("recipientWallet"))).toBe(true);
+
+    const selfRecipientRes = validateCustomRoute({
+      hops: [
+        { wallet: hop1, waitSeconds: 60 },
+        { wallet: hop2, waitSeconds: 60 },
+      ],
+      mode: "single",
+      env: "devnet",
+      sourceOwner: sender,
+      recipientWallet: sender,
+    });
+    expect(selfRecipientRes.valid).toBe(false);
+    expect(selfRecipientRes.errors.some((e) => e.includes("identical to sourceOwner"))).toBe(true);
+  });
 });
 
 describe("Batch CSV parser & Revolver validator", () => {
@@ -154,13 +186,35 @@ describe("Batch CSV parser & Revolver validator", () => {
     expect(dup.errors.some((e) => e.includes("duplicate"))).toBe(true);
   });
 
-  it("warns on SOL shares below rent-exempt minimum after fees (MH_017 guard)", () => {
-    const parsed = parseBatchDestinationsCsv(`${w1},0.0001`, 9, {
+  it("rejects SOL shares below rent-exempt minimum without leaking invalid rows into totals and differentiates v1 vs v2 fee semantics", () => {
+    const tooSmallV1 = parseBatchDestinationsCsv(`${w1},0.0001`, 9, {
       maxDestinations: 20,
       isNativeSol: true,
       minSolRentLamports: 890_880,
+      feeMode: "v1",
     });
-    expect(parsed.errors.some((e) => e.includes("MH_017"))).toBe(true);
+    expect(tooSmallV1.errors.some((e) => e.includes("MH_017"))).toBe(true);
+    expect(tooSmallV1.rows).toHaveLength(0);
+    expect(tooSmallV1.totalRaw).toBe("0");
+
+    // 0.000891 SOL = 891,000 lamports: valid in v2 (fees paid on top), rejected in v1 (0.5% reduces below 890,880)
+    const boundaryV2 = parseBatchDestinationsCsv(`${w1},0.000891`, 9, {
+      maxDestinations: 255,
+      isNativeSol: true,
+      minSolRentLamports: 890_880,
+      feeMode: "v2",
+    });
+    expect(boundaryV2.errors).toEqual([]);
+    expect(boundaryV2.rows).toHaveLength(1);
+
+    const boundaryV1 = parseBatchDestinationsCsv(`${w1},0.000891`, 9, {
+      maxDestinations: 20,
+      isNativeSol: true,
+      minSolRentLamports: 890_880,
+      feeMode: "v1",
+    });
+    expect(boundaryV1.errors.some((e) => e.includes("MH_017"))).toBe(true);
+    expect(boundaryV1.rows).toHaveLength(0);
   });
 
   it("validates v2 Revolver bounds", () => {

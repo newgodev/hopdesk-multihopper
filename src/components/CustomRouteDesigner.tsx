@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Library,
+  Sparkles,
 } from "lucide-react";
 import { HOP_BUNDLES } from "@/lib/multihopper/constants";
 import { validateCustomRoute } from "@/lib/multihopper/validation";
@@ -28,13 +29,22 @@ interface CustomRouteDesignerProps {
   destinationWallets: string[];
   hops: CustomHopSpec[];
   onHopsChange: (hops: CustomHopSpec[]) => void;
+  selectedTemplateId: number | null;
+  onSelectTemplate: (template: RouteTemplate | null) => void;
   libraryWallets: HopLibraryWallet[];
   libraryNotice?: string | null;
   templates: RouteTemplate[];
   onSaveTemplate: (name: string, description: string) => Promise<void>;
   onDeleteTemplate: (id: number) => Promise<void>;
+  templateError?: string | null;
   liveKeyConnected: boolean;
 }
+
+const DEVNET_SAMPLE_WALLET_HOPS: CustomHopSpec[] = [
+  { wallet: "64CuV85HHCydAwxQMoXwZ9HXoyw5qE65NkiJxCtuFErF", waitSeconds: 60 },
+  { wallet: "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", waitSeconds: 120 },
+  { wallet: "H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS", waitSeconds: 180 },
+];
 
 export function CustomRouteDesigner({
   env,
@@ -44,11 +54,14 @@ export function CustomRouteDesigner({
   destinationWallets,
   hops,
   onHopsChange,
+  selectedTemplateId,
+  onSelectTemplate,
   libraryWallets,
   libraryNotice,
   templates,
   onSaveTemplate,
   onDeleteTemplate,
+  templateError,
   liveKeyConnected,
 }: CustomRouteDesignerProps) {
   const [templateName, setTemplateName] = React.useState("");
@@ -69,30 +82,34 @@ export function CustomRouteDesigner({
     [hops, mode, env, sourceOwner, recipientWallet, destinationWallets]
   );
 
+  function updateHopsAndDetachTemplate(next: CustomHopSpec[]) {
+    if (selectedTemplateId !== null) {
+      onSelectTemplate(null);
+    }
+    onHopsChange(next);
+  }
+
   function addBundleHop(bundle: HopBundleId = "cex") {
     if (hops.length >= 10) return;
     if (env === "devnet") {
-      onHopsChange([
-        ...hops,
-        { wallet: "", waitSeconds: 120 },
-      ]);
+      updateHopsAndDetachTemplate([...hops, { wallet: "", waitSeconds: 120 }]);
       return;
     }
-    onHopsChange([...hops, { bundle, waitSeconds: 180 }]);
+    updateHopsAndDetachTemplate([...hops, { bundle, waitSeconds: 180 }]);
   }
 
   function addWalletHop(address = "") {
     if (hops.length >= 10) return;
-    onHopsChange([...hops, { wallet: address, waitSeconds: 180 }]);
+    updateHopsAndDetachTemplate([...hops, { wallet: address, waitSeconds: 180 }]);
   }
 
   function updateHop(index: number, next: CustomHopSpec) {
-    onHopsChange(hops.map((h, i) => (i === index ? next : h)));
+    updateHopsAndDetachTemplate(hops.map((h, i) => (i === index ? next : h)));
   }
 
   function removeHop(index: number) {
     if (hops.length <= 2) return;
-    onHopsChange(hops.filter((_, i) => i !== index));
+    updateHopsAndDetachTemplate(hops.filter((_, i) => i !== index));
   }
 
   async function handleSaveTemplate() {
@@ -107,6 +124,9 @@ export function CustomRouteDesigner({
     }
   }
 
+  const hasDevnetBundles =
+    env === "devnet" && hops.some((h) => "bundle" in h);
+
   return (
     <div className="rounded-xl border border-borderSubtle bg-surface/85 p-4 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -115,8 +135,23 @@ export function CustomRouteDesigner({
           <h3 className="text-sm font-semibold text-slate-100">
             Custom Route Studio &amp; Hop Library
           </h3>
+          {selectedTemplateId !== null && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] text-cyan-200">
+              Using routeTemplateId #{selectedTemplateId}
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {hasDevnetBundles && (
+            <button
+              type="button"
+              onClick={() => updateHopsAndDetachTemplate(DEVNET_SAMPLE_WALLET_HOPS)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/25"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Use Explicit Devnet Wallets
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowLibrary((v) => !v)}
@@ -162,7 +197,9 @@ export function CustomRouteDesigner({
                   }}
                   className="w-full rounded border border-borderSubtle bg-surface px-2 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
                 >
-                  <option value="bundle">Library Bundle (Mainnet)</option>
+                  <option value="bundle" disabled={env === "devnet"}>
+                    Library Bundle {env === "devnet" ? "(Mainnet Only)" : "(Mainnet)"}
+                  </option>
                   <option value="wallet">Custom Wallet Address</option>
                 </select>
               </div>
@@ -302,6 +339,12 @@ export function CustomRouteDesigner({
 
       {/* Route Templates Save & Load */}
       <div className="border-t border-borderSubtle pt-3 space-y-2.5">
+        {templateError && (
+          <div className="flex items-start gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-300">
+            <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span>{templateError}</span>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
@@ -335,28 +378,36 @@ export function CustomRouteDesigner({
 
         {templates.length > 0 && (
           <div className="flex flex-wrap gap-2">
-            {templates.map((tpl) => (
-              <div
-                key={tpl.id}
-                className="inline-flex items-center gap-2 rounded-lg border border-borderSubtle bg-panel px-2.5 py-1 text-xs"
-              >
-                <button
-                  type="button"
-                  onClick={() => onHopsChange(tpl.route.hops)}
-                  className="font-mono text-cyan-300 hover:underline"
+            {templates.map((tpl) => {
+              const isSelected = selectedTemplateId === tpl.id;
+              return (
+                <div
+                  key={tpl.id}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 text-xs ${
+                    isSelected
+                      ? "border-cyan-500/60 bg-cyan-500/15"
+                      : "border-borderSubtle bg-panel"
+                  }`}
                 >
-                  #{tpl.id} {tpl.name} ({tpl.route.hops.length}h)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteTemplate(tpl.id)}
-                  className="text-slate-500 hover:text-rose-400"
-                  aria-label={`Delete template ${tpl.name}`}
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
+                  <button
+                    type="button"
+                    onClick={() => onSelectTemplate(tpl)}
+                    className="font-mono text-cyan-300 hover:underline"
+                    title="Bind this saved routeTemplateId to your next estimate & transfer"
+                  >
+                    #{tpl.id} {tpl.name} ({tpl.route.hops.length}h)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onDeleteTemplate(tpl.id)}
+                    className="text-slate-500 hover:text-rose-400"
+                    aria-label={`Delete template ${tpl.name}`}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

@@ -25,10 +25,15 @@ describe("Token BigInt parsing and formatting", () => {
     expect(() => parseTokenAmountToRaw("abc", 6)).toThrow(/invalid/i);
   });
 
-  it("formats raw amounts cleanly", () => {
+  it("formats raw amounts cleanly including > MAX_SAFE_INTEGER BigInt strings", () => {
     expect(formatRawTokenAmount("993905472", 9, 6)).toBe("0.993905");
     expect(formatRawTokenAmount("2500000000", 6)).toBe("2,500");
     expect(formatRawTokenAmount(0n, 6)).toBe("0");
+    // Exceeds Number.MAX_SAFE_INTEGER (9,007,199,254,740,991) without losing low digits
+    expect(formatRawTokenAmount("123456789012345678901", 9, 9)).toBe(
+      "123,456,789,012.345678901"
+    );
+    expect(() => formatRawTokenAmount("not-a-number", 6)).toThrow(/invalid/i);
   });
 });
 
@@ -113,6 +118,43 @@ describe("MultiHopper v1 pricing engine (official worked example & boundaries)",
       BigInt(est.totalFlatFeeLamports);
     expect(spent <= 418_800_000n).toBe(true);
   });
+
+  it("does not double-count protocolFlatFeeLamports in native SOL upfront total and adds >6h single-recipient re-screening on mainnet", () => {
+    const shortSol = simulateV1Estimate({
+      tokenMint: SOLANA_NATIVE_MINT,
+      amountRaw: "1000000000",
+      tokenDecimals: 9,
+      hops: 3,
+      tokenPriceUsd: 120,
+      arrivalSeconds: 300,
+      env: "mainnet",
+    });
+    const b = shortSol.sol.breakdown;
+    // Native SOL: amountRaw already covers totalFlatFeeLamports
+    expect(shortSol.sol.requiredSolUpFrontLamports).toBe(
+      1_000_000_000 +
+        b.routeInitRentLamports +
+        b.orchestratorRentLamports +
+        b.ataRentLamports +
+        b.dispersionRentLamports +
+        b.transactionFeesLamports +
+        b.screeningFeeLamports
+    );
+
+    const lateSol = simulateV1Estimate({
+      tokenMint: SOLANA_NATIVE_MINT,
+      amountRaw: "1000000000",
+      tokenDecimals: 9,
+      hops: 3,
+      tokenPriceUsd: 120,
+      arrivalSeconds: 8 * 3600,
+      env: "mainnet",
+    });
+    // Single-recipient > 6h triggers 1 additional payout re-screen (0.002 SOL)
+    expect(lateSol.sol.breakdown.screeningFeeLamports).toBe(
+      shortSol.sol.breakdown.screeningFeeLamports + 2_000_000
+    );
+  });
 });
 
 describe("MultiHopper Solana v2 One-Payment pricing engine", () => {
@@ -165,6 +207,33 @@ describe("MultiHopper Solana v2 One-Payment pricing engine", () => {
     expect(est.paymentSolAmountLamports).not.toBeNull();
     expect(BigInt(est.paymentSolAmountLamports!)).toBeGreaterThanOrEqual(
       900_000n
+    );
+  });
+
+  it("accounts for Revolver fragmented payout transactions in v2 network fees", () => {
+    const base = simulateV2Estimate({
+      amountDeliveredRaw: "1000000000",
+      tokenMint: null,
+      tokenDecimals: 9,
+      tokenPriceUsd: 100,
+      solPriceUsd: 100,
+      hopCount: 3,
+      destinationCount: 1,
+      env: "mainnet",
+    });
+    const rev = simulateV2Estimate({
+      amountDeliveredRaw: "1000000000",
+      tokenMint: null,
+      tokenDecimals: 9,
+      tokenPriceUsd: 100,
+      solPriceUsd: 100,
+      hopCount: 3,
+      destinationCount: 1,
+      revolverFragments: 8,
+      env: "mainnet",
+    });
+    expect(BigInt(rev.networkFeeLamports) - BigInt(base.networkFeeLamports)).toBe(
+      7n * 7_000n
     );
   });
 });

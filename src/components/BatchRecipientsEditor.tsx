@@ -26,12 +26,18 @@ interface BatchRecipientsEditorProps {
   tokenSymbol: string;
   tokenDecimals: number;
   isNativeSol: boolean;
+  feeMode: "v1" | "v2";
 }
 
-const SAMPLE_PAYROLL_CSV = `wallet,amount,label
-7pBqizvE8vQZ29F49NWSu9cho3s7M9SqJyNN1UoQyQ2u,2500,Lead Protocol Eng
-3UdgSTpcUbiBSmgdPBiVHRMbcDS731kMT6bAQQZgE3c4,1800,Security Auditor
-DQTf1yf1YM4B48PqJyQ53SEWGDM6ib4YBV7P3wm2MCxj,1200,Frontend & Design`;
+const SAMPLE_USDC_PAYROLL_CSV = `wallet,amount,label
+7pBqizvE8vQZ29F49NWSu9cho3s7M9SqJyNN1UoQyQ2u,2500,Protocol Eng
+3UdgSTpcUbiBSmgdPBiVHRMbcDS731kMT6bAQQZgE3c4,1800,Security Audit
+DQTf1yf1YM4B48PqJyQ53SEWGDM6ib4YBV7P3wm2MCxj,1200,Design Lead`;
+
+const SAMPLE_SOL_PAYROLL_CSV = `wallet,amount,label
+7pBqizvE8vQZ29F49NWSu9cho3s7M9SqJyNN1UoQyQ2u,1.5,Protocol Eng
+3UdgSTpcUbiBSmgdPBiVHRMbcDS731kMT6bAQQZgE3c4,0.8,Security Audit
+DQTf1yf1YM4B48PqJyQ53SEWGDM6ib4YBV7P3wm2MCxj,0.5,Design Lead`;
 
 export function BatchRecipientsEditor({
   mode,
@@ -44,10 +50,13 @@ export function BatchRecipientsEditor({
   tokenSymbol,
   tokenDecimals,
   isNativeSol,
+  feeMode,
 }: BatchRecipientsEditorProps) {
   const [csvOpen, setCsvOpen] = React.useState(false);
   const [csvInput, setCsvInput] = React.useState("");
   const [csvErrors, setCsvErrors] = React.useState<string[]>([]);
+
+  const sampleCsv = isNativeSol ? SAMPLE_SOL_PAYROLL_CSV : SAMPLE_USDC_PAYROLL_CSV;
 
   const singleCheck = React.useMemo(
     () =>
@@ -65,13 +74,15 @@ export function BatchRecipientsEditor({
     return parseBatchDestinationsCsv(csvLines, tokenDecimals, {
       maxDestinations,
       isNativeSol,
+      feeMode,
     });
-  }, [recipients, tokenDecimals, maxDestinations, isNativeSol]);
+  }, [recipients, tokenDecimals, maxDestinations, isNativeSol, feeMode]);
 
   function handleImportCsv() {
     const parsed = parseBatchDestinationsCsv(csvInput, tokenDecimals, {
       maxDestinations,
       isNativeSol,
+      feeMode,
     });
     setCsvErrors(parsed.errors);
     if (parsed.rows.length > 0 && parsed.errors.length === 0) {
@@ -189,7 +200,7 @@ export function BatchRecipientsEditor({
               <button
                 type="button"
                 onClick={() => {
-                  setCsvInput(SAMPLE_PAYROLL_CSV);
+                  setCsvInput(sampleCsv);
                   setCsvOpen(true);
                   setCsvErrors([]);
                 }}
@@ -228,7 +239,7 @@ export function BatchRecipientsEditor({
                 value={csvInput}
                 onChange={(e) => setCsvInput(e.target.value)}
                 className="w-full rounded border border-borderSubtle bg-surface p-2 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
-                placeholder={SAMPLE_PAYROLL_CSV}
+                placeholder={sampleCsv}
               />
               {csvErrors.length > 0 && (
                 <div className="rounded bg-rose-500/10 p-2 text-xs text-rose-300 border border-rose-500/30 space-y-1">
@@ -263,7 +274,7 @@ export function BatchRecipientsEditor({
                   value={row.address}
                   onChange={(e) => updateRow(row.id, { address: e.target.value })}
                   placeholder="Solana wallet address"
-                  className="col-span-6 rounded border border-borderSubtle bg-surface px-2 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                  className="col-span-6 sm:col-span-5 rounded border border-borderSubtle bg-surface px-2 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
                 />
                 <input
                   type="text"
@@ -272,14 +283,14 @@ export function BatchRecipientsEditor({
                     updateRow(row.id, { amountTokens: e.target.value })
                   }
                   placeholder={`Amount (${tokenSymbol})`}
-                  className="col-span-3 rounded border border-borderSubtle bg-surface px-2 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-cyan-500 focus:outline-none"
+                  className="col-span-3 sm:col-span-2 rounded border border-borderSubtle bg-surface px-2 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-cyan-500 focus:outline-none"
                 />
                 <input
                   type="text"
                   value={row.label}
                   onChange={(e) => updateRow(row.id, { label: e.target.value })}
                   placeholder="Memo"
-                  className="col-span-1 hidden sm:block rounded border border-borderSubtle bg-surface px-1.5 py-1.5 text-[11px] text-slate-300 focus:border-cyan-500 focus:outline-none"
+                  className="hidden sm:block sm:col-span-3 rounded border border-borderSubtle bg-surface px-2 py-1.5 text-xs text-slate-300 focus:border-cyan-500 focus:outline-none"
                 />
                 <button
                   type="button"

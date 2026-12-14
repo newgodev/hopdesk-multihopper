@@ -36,7 +36,7 @@ import {
   validateSolanaAddress,
 } from "@/lib/multihopper/validation";
 import {
-  buildV2OnePaymentTransaction,
+  buildV2OnePaymentBundle,
   executeV1PreparedBundle,
   type V1StageProgressEvent,
 } from "@/lib/solana/transactions";
@@ -72,6 +72,40 @@ interface HopDeskAppProps {
   onEnvChange: (env: MultiHopperEnv) => void;
 }
 
+const DEFAULT_MAINNET_CUSTOM_HOPS: CustomHopSpec[] = [
+  { bundle: "cex", waitSeconds: 120 },
+  { bundle: "dex", waitSeconds: 240 },
+  { bundle: "kol", waitSeconds: 360 },
+];
+
+const DEFAULT_DEVNET_CUSTOM_HOPS: CustomHopSpec[] = [
+  { wallet: "64CuV85HHCydAwxQMoXwZ9HXoyw5qE65NkiJxCtuFErF", waitSeconds: 60 },
+  { wallet: "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", waitSeconds: 120 },
+  { wallet: "H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS", waitSeconds: 180 },
+];
+
+function resolveTransferTokenMeta(
+  v2: V2Transfer | null,
+  v1: V1Transfer | null,
+  fallback: TokenPreset
+): { symbol: string; decimals: number } {
+  const mint = v2 ? v2.tokenMint : v1 ? v1.tokenMint : undefined;
+  if (mint === undefined) {
+    return { symbol: fallback.symbol, decimals: fallback.decimals };
+  }
+  if (mint === null || mint === SOLANA_NATIVE_MINT) {
+    return { symbol: "SOL", decimals: 9 };
+  }
+  const preset = TOKEN_PRESETS.find((t) => t.mint === mint);
+  if (preset) {
+    return { symbol: preset.symbol, decimals: preset.decimals };
+  }
+  return {
+    symbol: `${mint.slice(0, 4)}…${mint.slice(-4)} (raw)`,
+    decimals: 0,
+  };
+}
+
 export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
   const { connection } = useConnection();
   const {
@@ -80,7 +114,6 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     publicKey,
     connected,
     connecting,
-    select,
     connect,
     disconnect,
     signTransaction,
@@ -89,10 +122,18 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
   // Top-level navigation & connection modals
   const [activeTab, setActiveTab] = React.useState<ActiveTab>("compose");
   const [walletModalOpen, setWalletModalOpen] = React.useState(false);
+  const [walletConnectError, setWalletConnectError] = React.useState<
+    string | null
+  >(null);
   const [apiModalOpen, setApiModalOpen] = React.useState(false);
+  const userToggledEnvRef = React.useRef(false);
 
-  // Session API Key (memory-only, never persisted to localStorage)
-  const [sessionApiKey, setSessionApiKey] = React.useState("");
+  // Per-environment Session API Keys (memory-only, strictly isolated between devnet and mainnet)
+  const [sessionApiKeys, setSessionApiKeys] = React.useState<
+    Record<MultiHopperEnv, string>
+  >({ devnet: "", mainnet: "" });
+  const activeSessionKey = sessionApiKeys[env];
+
   const [serverKeys, setServerKeys] = React.useState({
     devnet: false,
     mainnet: false,
@@ -144,11 +185,13 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     minGapSeconds: 45,
     maxGapSeconds: 180,
   });
-  const [customHops, setCustomHops] = React.useState<CustomHopSpec[]>([
-    { bundle: "cex", waitSeconds: 120 },
-    { bundle: "dex", waitSeconds: 240 },
-    { bundle: "kol", waitSeconds: 360 },
-  ]);
+  const [customHops, setCustomHops] = React.useState<CustomHopSpec[]>(
+    DEFAULT_DEVNET_CUSTOM_HOPS
+  );
+  const [selectedTemplateId, setSelectedTemplateId] = React.useState<
+    number | null
+  >(null);
+  const [templateError, setTemplateError] = React.useState<string | null>(null);
   const [manualRefundAddress, setManualRefundAddress] = React.useState("");
 
   // Live API responses
@@ -185,23 +228,53 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
   const [creatingTransfer, setCreatingTransfer] = React.useState(false);
 
   const liveKeyConnected = Boolean(
-    sessionApiKey.trim() ||
+    activeSessionKey.trim() ||
       (env === "mainnet" ? serverKeys.mainnet : serverKeys.devnet)
   );
+
+  const handleSelectEnv = React.useCallback(
+    (nextEnv: MultiHopperEnv) => {
+      userToggledEnvRef.current = true;
+      setSelectedTemplateId(null);
+      setTemplateError(null);
+      // Swap default preview hops between bundle (mainnet) and explicit wallets (devnet)
+      setCustomHops((prev) => {
+        if (nextEnv === "devnet" && prev.every((h) => "bundle" in h)) {
+          return DEFAULT_DEVNET_CUSTOM_HOPS;
+        }
+        if (
+          nextEnv === "mainnet" &&
+          prev === DEFAULT_DEVNET_CUSTOM_HOPS
+        ) {
+          return DEFAULT_MAINNET_CUSTOM_HOPS;
+        }
+        return prev;
+      });
+      onEnvChange(nextEnv);
+    },
+    [onEnvChange]
+  );
+
+  const handleSelectEngine = React.useCallback((nextEngine: EngineMode) => {
+    setEngine(nextEngine);
+    if (nextEngine === "v1-easy") {
+      setHopsCount((prev) => Math.max(3, prev));
+    }
+  }, []);
 
   const buildApiHeaders = React.useCallback(
     (includeJson = true): Record<string, string> => {
       const headers: Record<string, string> = { "x-mh-env": env };
       if (includeJson) headers["Content-Type"] = "application/json";
-      if (sessionApiKey.trim()) {
-        headers["x-mh-session-key"] = sessionApiKey.trim();
+      if (activeSessionKey.trim()) {
+        headers["x-mh-session-key"] = activeSessionKey.trim();
       }
       return headers;
     },
-    [env, sessionApiKey]
+    [env, activeSessionKey]
   );
 
-  // Initial health check
+  // Initial health check & sync server-configured defaultEnv
   React.useEffect(() => {
     fetch("/api/health")
       .then((r) => r.json())
@@ -212,12 +285,27 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         if (data?.rewardsWallet) {
           setRewardsWallet(data.rewardsWallet);
         }
+        if (
+          !userToggledEnvRef.current &&
+          (data?.defaultEnv === "mainnet" || data?.defaultEnv === "devnet")
+        ) {
+          onEnvChange(data.defaultEnv);
+          if (data.defaultEnv === "mainnet") {
+            setCustomHops(DEFAULT_MAINNET_CUSTOM_HOPS);
+          }
+        }
       })
       .catch(() => {});
-  }, []);
+  }, [onEnvChange]);
+
+  // Keep SOL spot price consistent across both SOL pricing and screening quotes
+  const effectiveTokenPriceUsd = selectedToken.isNativeSol
+    ? solPriceUsd
+    : selectedToken.defaultPriceUsd;
 
   // Derive active batch totals & raw amount
   const maxDestinations = engine === "v2" ? 255 : 20;
+  const activeFeeMode: "v1" | "v2" = engine === "v2" ? "v2" : "v1";
 
   const parsedBatch = React.useMemo(() => {
     const csvLines = recipients
@@ -227,8 +315,9 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     return parseBatchDestinationsCsv(csvLines, selectedToken.decimals, {
       maxDestinations,
       isNativeSol: selectedToken.isNativeSol,
+      feeMode: activeFeeMode,
     });
-  }, [recipients, selectedToken, maxDestinations]);
+  }, [recipients, selectedToken, maxDestinations, activeFeeMode]);
 
   const effectiveAmountRaw = React.useMemo(() => {
     if (recipientMode === "multi") {
@@ -254,7 +343,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     return Math.max(60, arrivalMinutes * 60);
   }, [engine, customHops, arrivalMinutes]);
 
-  // Compute v2 estimate instantaneously
+  // Compute v2 estimate instantaneously (including Revolver fragment network fees)
   const v2Estimate = React.useMemo(() => {
     if (BigInt(effectiveAmountRaw || "0") <= 0n) return null;
     try {
@@ -262,10 +351,14 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         amountDeliveredRaw: effectiveAmountRaw,
         tokenMint: selectedToken.isNativeSol ? null : selectedToken.mint,
         tokenDecimals: selectedToken.decimals,
-        tokenPriceUsd: selectedToken.defaultPriceUsd,
+        tokenPriceUsd: effectiveTokenPriceUsd,
         solPriceUsd,
         hopCount: Math.max(1, Math.min(10, hopsCount)),
         destinationCount: effectiveDestinationCount,
+        revolverFragments:
+          engine === "v2" && recipientMode === "single" && revolverEnabled
+            ? revolverConfig.fragments
+            : undefined,
         samePayerAndRefund: !manualRefundAddress.trim(),
         env,
       });
@@ -275,20 +368,38 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
   }, [
     effectiveAmountRaw,
     selectedToken,
+    effectiveTokenPriceUsd,
     solPriceUsd,
     hopsCount,
     effectiveDestinationCount,
+    engine,
+    recipientMode,
+    revolverEnabled,
+    revolverConfig.fragments,
     manualRefundAddress,
     env,
   ]);
 
-  // Debounced v1 /estimate call (hits real API when key connected, transparent simulation otherwise)
+  // Debounced v1 /estimate call with AbortController to prevent stale race overrides
   React.useEffect(() => {
     if (BigInt(effectiveAmountRaw || "0") <= 0n) {
       setV1Estimate(null);
       return;
     }
 
+    if (engine === "v1-custom" && selectedTemplateId === null) {
+      const check = validateCustomRoute({
+        hops: customHops,
+        mode: recipientMode,
+        env,
+      });
+      if (!check.valid) {
+        setV1Estimate(null);
+        return;
+      }
+    }
+
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       setV1Estimating(true);
       try {
@@ -297,13 +408,17 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
           tokenMint: selectedToken.mint,
           amountRaw: effectiveAmountRaw,
           tokenDecimals: selectedToken.decimals,
-          tokenPriceUsd: selectedToken.defaultPriceUsd,
+          tokenPriceUsd: effectiveTokenPriceUsd,
         };
         if (recipientMode === "multi") {
           body.destinationCount = Math.min(20, effectiveDestinationCount);
         }
         if (engine === "v1-custom") {
-          body.route = { hops: customHops };
+          if (selectedTemplateId !== null && liveKeyConnected) {
+            body.routeTemplateId = selectedTemplateId;
+          } else {
+            body.route = { hops: customHops };
+          }
         } else {
           body.hops = Math.max(3, Math.min(10, hopsCount));
           body.arrivalSeconds = Math.max(60, arrivalMinutes * 60);
@@ -313,30 +428,39 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
           method: "POST",
           headers: buildApiHeaders(true),
           body: JSON.stringify(body),
+          signal: controller.signal,
         });
         const data = await res.json();
-        if (res.ok && data?.estimate) {
+        if (!controller.signal.aborted && res.ok && data?.estimate) {
           setV1Estimate(data.estimate);
           setV1EstimateMode(data.mode === "live" ? "live" : "simulation");
         }
-      } catch {
-        // Keep last estimate on transient network issue
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
       } finally {
-        setV1Estimating(false);
+        if (!controller.signal.aborted) {
+          setV1Estimating(false);
+        }
       }
     }, 320);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [
     env,
     engine,
     selectedToken,
+    effectiveTokenPriceUsd,
     effectiveAmountRaw,
     recipientMode,
     effectiveDestinationCount,
     hopsCount,
     arrivalMinutes,
     customHops,
+    selectedTemplateId,
+    liveKeyConnected,
     buildApiHeaders,
   ]);
 
@@ -406,6 +530,12 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
       const check = validateSolanaAddress(singleRecipient);
       if (!check.valid) {
         setComposerError(`Invalid recipient wallet: ${check.error}`);
+        return;
+      }
+      if (!check.onCurve) {
+        setComposerError(
+          "Recipient wallet must be a regular on-curve Solana wallet (not a PDA or program address)."
+        );
         return;
       }
     } else if (parsedBatch.errors.length > 0 || parsedBatch.rows.length === 0) {
@@ -520,7 +650,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
           tokenSymbol: selectedToken.symbol,
           sourceOwner: publicKey.toBase58(),
           externalId: generateExternalId("hdv1"),
-          tokenPriceUsd: selectedToken.defaultPriceUsd,
+          tokenPriceUsd: effectiveTokenPriceUsd,
         };
 
         if (recipientMode === "single") {
@@ -533,7 +663,11 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         }
 
         if (engine === "v1-custom") {
-          payload.route = { hops: customHops };
+          if (selectedTemplateId !== null) {
+            payload.routeTemplateId = selectedTemplateId;
+          } else {
+            payload.route = { hops: customHops };
+          }
         } else {
           payload.hops = Math.max(3, Math.min(10, hopsCount));
           payload.arrivalSeconds = Math.max(60, arrivalMinutes * 60);
@@ -558,33 +692,63 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         void refreshIntegrationData();
       }
     } catch (err) {
-      setComposerError(err instanceof Error ? err.message : "Transfer creation failed");
+      setComposerError(
+        err instanceof Error ? err.message : "Transfer creation failed"
+      );
     } finally {
       setCreatingTransfer(false);
     }
   }
 
-  // Execute v2 One-Payment via connected Solana wallet
+  // Execute v2 One-Payment via connected Solana wallet (matching blockhash + strict err check)
   async function handlePayV2WithWallet() {
     if (!activeV2Transfer || !publicKey || !signTransaction) return;
     setExecuting(true);
     setExecError(null);
     try {
-      const tx = await buildV2OnePaymentTransaction({
+      const modalToken = resolveTransferTokenMeta(
+        activeV2Transfer,
+        null,
+        selectedToken
+      );
+      const bundle = await buildV2OnePaymentBundle({
         transfer: activeV2Transfer,
         payer: publicKey,
         connection,
+        tokenDecimals:
+          activeV2Transfer.tokenMint && modalToken.decimals > 0
+            ? modalToken.decimals
+            : undefined,
       });
-      const signed = await signTransaction(tx);
-      const sig = await connection.sendRawTransaction(signed.serialize(), {
-        skipPreflight: false,
-        maxRetries: 3,
-      });
-      const latest = await connection.getLatestBlockhash("confirmed");
-      await connection.confirmTransaction(
-        { signature: sig, ...latest },
-        "confirmed"
+      const signed = await signTransaction(bundle.transaction);
+      const sig = await connection.sendRawTransaction(
+        signed.serialize({ requireAllSignatures: false }),
+        {
+          skipPreflight: false,
+          maxRetries: 3,
+        }
       );
+
+      const confirmation =
+        bundle.blockhash && bundle.lastValidBlockHeight !== undefined
+          ? await connection.confirmTransaction(
+              {
+                signature: sig,
+                blockhash: bundle.blockhash,
+                lastValidBlockHeight: bundle.lastValidBlockHeight,
+              },
+              "confirmed"
+            )
+          : await connection.confirmTransaction(sig, "confirmed");
+
+      if (confirmation.value.err) {
+        throw new Error(
+          `On-chain payment failed (${sig}): ${JSON.stringify(
+            confirmation.value.err
+          )}`
+        );
+      }
+
       setLastTxSig(sig);
       await handleRefreshActiveTransfer();
     } catch (err) {
@@ -596,7 +760,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     }
   }
 
-  // Execute / Resume v1 Ordered Transaction Bundle
+  // Execute / Resume v1 Ordered Transaction Bundle (with official 3s RPC propagation delay)
   async function handleResumeV1Prepare() {
     if (!activeV1Transfer || !signTransaction) return;
     setExecuting(true);
@@ -624,6 +788,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         preparedTxs: prepData.preparedTxs,
         connection,
         signTransaction,
+        propagationDelayMs: 3000,
         confirmBroadcast: async (confirmBody) => {
           const cRes = await fetch(
             `/api/multihopper/transfers/${activeV1Transfer.id}/confirm-broadcast?env=${env}`,
@@ -650,7 +815,9 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
       });
 
       setActiveV1Transfer((prev) =>
-        prev ? { ...prev, status: result.finalStatus as V1Transfer["status"] } : prev
+        prev
+          ? { ...prev, status: result.finalStatus as V1Transfer["status"] }
+          : prev
       );
       await handleRefreshActiveTransfer();
     } catch (err) {
@@ -687,6 +854,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
   }
 
   async function handleSaveTemplate(name: string, description: string) {
+    setTemplateError(null);
     const res = await fetch("/api/multihopper/route-templates", {
       method: "POST",
       headers: buildApiHeaders(true),
@@ -699,19 +867,33 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     });
     const data = await res.json();
     if (!res.ok) {
-      setComposerError(
+      setTemplateError(
         `${data?.error?.code || "ERROR"}: ${data?.error?.message || "Template save failed"}`
       );
       return;
+    }
+    if (data?.template?.id) {
+      setSelectedTemplateId(data.template.id);
     }
     void refreshIntegrationData();
   }
 
   async function handleDeleteTemplate(id: number) {
-    await fetch(`/api/multihopper/route-templates/${id}?env=${env}`, {
+    setTemplateError(null);
+    const res = await fetch(`/api/multihopper/route-templates/${id}?env=${env}`, {
       method: "DELETE",
       headers: buildApiHeaders(false),
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setTemplateError(
+        `${data?.error?.code || "ERROR"}: ${data?.error?.message || "Template delete failed"}`
+      );
+      return;
+    }
+    if (selectedTemplateId === id) {
+      setSelectedTemplateId(null);
+    }
     void refreshIntegrationData();
   }
 
@@ -721,8 +903,14 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
     4
   );
 
+  const modalTokenMeta = resolveTransferTokenMeta(
+    activeV2Transfer,
+    activeV1Transfer,
+    selectedToken
+  );
+
   return (
-    <div className="min-h-screen bg-obsidian bg-precision-grid text-slate-100">
+    <div className="min-h-screen w-full overflow-x-hidden bg-obsidian bg-precision-grid text-slate-100 flex flex-col">
       {/* Top Navigation Shell */}
       <header className="sticky top-0 z-30 border-b border-borderSubtle bg-obsidian/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
@@ -765,7 +953,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
             <div className="inline-flex rounded-lg border border-borderSubtle bg-surface p-0.5 text-xs font-mono">
               <button
                 type="button"
-                onClick={() => onEnvChange("devnet")}
+                onClick={() => handleSelectEnv("devnet")}
                 className={`rounded-md px-2.5 py-1 transition ${
                   env === "devnet"
                     ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
@@ -776,7 +964,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
               </button>
               <button
                 type="button"
-                onClick={() => onEnvChange("mainnet")}
+                onClick={() => handleSelectEnv("mainnet")}
                 className={`rounded-md px-2.5 py-1 transition ${
                   env === "mainnet"
                     ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
@@ -821,7 +1009,10 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
             ) : (
               <button
                 type="button"
-                onClick={() => setWalletModalOpen(true)}
+                onClick={() => {
+                  setWalletConnectError(null);
+                  setWalletModalOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
                 <Wallet className="h-3.5 w-3.5" />
@@ -865,12 +1056,12 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 space-y-6">
+      <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 px-4 py-6 sm:px-6 space-y-6">
         {/* Simulation Mode Transparency Banner */}
         {!liveKeyConnected && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
-            <div className="flex items-center gap-2">
-              <Shield className="h-4 w-4 text-amber-400 shrink-0" />
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            <div className="flex items-start sm:items-center gap-2 flex-1 min-w-0">
+              <Shield className="h-4 w-4 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
               <span>
                 <strong>Simulation Preview Active:</strong> Pricing uses MultiHopper&apos;s exact documented on-chain fee schedule. Connect a free{" "}
                 <a
@@ -887,7 +1078,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
             <button
               type="button"
               onClick={() => setApiModalOpen(true)}
-              className="rounded-md bg-amber-500/20 border border-amber-400/40 px-3 py-1 font-semibold text-amber-100 hover:bg-amber-500/30"
+              className="shrink-0 self-start sm:self-center rounded-md bg-amber-500/20 border border-amber-400/40 px-3 py-1.5 font-semibold text-amber-100 hover:bg-amber-500/30"
             >
               Enter Session Key
             </button>
@@ -924,7 +1115,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setEngine(item.id)}
+                    onClick={() => handleSelectEngine(item.id)}
                     className={`rounded-xl border p-4 text-left transition ${
                       selected
                         ? "border-emerald-500/60 bg-panel shadow-[0_0_0_1px_rgba(16,185,129,0.2)]"
@@ -1142,7 +1333,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                 )}
 
                 <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
-                  <span>SOL Ref Price (for screening fee quote):</span>
+                  <span>SOL Ref Price (tier &amp; screening quote):</span>
                   <div className="flex items-center gap-1">
                     <span>$</span>
                     <input
@@ -1170,6 +1361,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                   tokenSymbol={selectedToken.symbol}
                   tokenDecimals={selectedToken.decimals}
                   isNativeSol={selectedToken.isNativeSol}
+                  feeMode={activeFeeMode}
                 />
               </div>
             </div>
@@ -1190,11 +1382,21 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                 }
                 hops={customHops}
                 onHopsChange={setCustomHops}
+                selectedTemplateId={selectedTemplateId}
+                onSelectTemplate={(tpl) => {
+                  if (!tpl) {
+                    setSelectedTemplateId(null);
+                    return;
+                  }
+                  setSelectedTemplateId(tpl.id);
+                  setCustomHops(tpl.route.hops);
+                }}
                 libraryWallets={libraryWallets}
                 libraryNotice={libraryNotice}
                 templates={templates}
                 onSaveTemplate={handleSaveTemplate}
                 onDeleteTemplate={handleDeleteTemplate}
+                templateError={templateError}
                 liveKeyConnected={liveKeyConnected}
               />
             )}
@@ -1295,31 +1497,38 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                     Solana v2 One-Payment ({v2Transfers.length})
                   </h3>
                   <div className="space-y-2">
-                    {v2Transfers.map((t) => (
-                      <button
-                        key={t.transferId}
-                        type="button"
-                        onClick={() => {
-                          setActiveV1Transfer(null);
-                          setActiveV2Transfer(t);
-                          setExecModalOpen(true);
-                        }}
-                        className="w-full rounded-lg border border-borderSubtle bg-obsidian p-3 text-left hover:border-cyan-500/50 transition"
-                      >
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-mono text-slate-200">
-                            {t.transferId.slice(0, 14)}…
-                          </span>
-                          <span className="rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
-                            {t.status}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex items-center justify-between text-[11px] font-mono text-slate-400">
-                          <span>Raw: {t.amount}</span>
-                          <span>{new Date(t.createdAt).toLocaleString()}</span>
-                        </div>
-                      </button>
-                    ))}
+                    {v2Transfers.map((t) => {
+                      const meta = resolveTransferTokenMeta(t, null, selectedToken);
+                      return (
+                        <button
+                          key={t.transferId}
+                          type="button"
+                          onClick={() => {
+                            setActiveV1Transfer(null);
+                            setActiveV2Transfer(t);
+                            setExecError(null);
+                            setExecModalOpen(true);
+                          }}
+                          className="w-full rounded-lg border border-borderSubtle bg-obsidian p-3 text-left hover:border-cyan-500/50 transition"
+                        >
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-mono text-slate-200">
+                              {t.transferId.slice(0, 14)}…
+                            </span>
+                            <span className="rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
+                              {t.status}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                            <span>
+                              {formatRawTokenAmount(t.amount, meta.decimals)}{" "}
+                              {meta.symbol}
+                            </span>
+                            <span>{new Date(t.createdAt).toLocaleString()}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -1328,38 +1537,44 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                     Solana v1 Programmable ({v1Transfers.length})
                   </h3>
                   <div className="space-y-2">
-                    {v1Transfers.map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveV2Transfer(null);
-                          setActiveV1Transfer(t);
-                          setV1Stages([]);
-                          setExecModalOpen(true);
-                        }}
-                        className="w-full rounded-lg border border-borderSubtle bg-obsidian p-3 text-left hover:border-emerald-500/50 transition"
-                      >
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-mono text-slate-200">
-                            #{t.id} {t.externalId ? `· ${t.externalId}` : ""}
-                          </span>
-                          <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] uppercase text-emerald-300">
-                            {t.status}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex items-center justify-between text-[11px] font-mono text-slate-400">
-                          <span>
-                            Phase: {t.phase ?? "—"} · Hops:{" "}
-                            {t.progress?.hopsCompleted ?? 0}/
-                            {t.progress?.hopsTotal ?? t.hops ?? "?"}
-                          </span>
-                          <span>
-                            {t.tokenMint === SOLANA_NATIVE_MINT ? "SOL" : "SPL"}
-                          </span>
-                        </div>
-                      </button>
-                    ))}
+                    {v1Transfers.map((t) => {
+                      const meta = resolveTransferTokenMeta(null, t, selectedToken);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveV2Transfer(null);
+                            setActiveV1Transfer(t);
+                            setV1Stages([]);
+                            setExecError(null);
+                            setExecModalOpen(true);
+                          }}
+                          className="w-full rounded-lg border border-borderSubtle bg-obsidian p-3 text-left hover:border-emerald-500/50 transition"
+                        >
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-mono text-slate-200">
+                              #{t.id} {t.externalId ? `· ${t.externalId}` : ""}
+                            </span>
+                            <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] uppercase text-emerald-300">
+                              {t.status}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                            <span>
+                              Phase: {t.phase ?? "—"} · Hops:{" "}
+                              {t.progress?.hopsCompleted ?? 0}/
+                              {t.progress?.hopsTotal ?? t.hops ?? "?"}
+                            </span>
+                            <span>
+                              {t.amountTokens
+                                ? `${t.amountTokens} ${meta.symbol}`
+                                : meta.symbol}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -1380,16 +1595,34 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         )}
 
         {/* TAB 4: WEBHOOKS */}
-        {activeTab === "webhooks" && <WebhookLab />}
+        {activeTab === "webhooks" && (
+          <WebhookLab
+            env={env}
+            liveKeyConnected={liveKeyConnected}
+            buildApiHeaders={buildApiHeaders}
+          />
+        )}
       </main>
+
+      {/* Protocol Transparency Footer */}
+      <footer className="mt-8 border-t border-borderSubtle/70 bg-surface/60">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3.5 text-[11px] text-slate-500 sm:px-6">
+          <span>
+            HopDesk · Powered by MultiHopper v1 &amp; v2 Solana APIs · Non-custodial 1:1 Token-2022 Vaults with on-chain TRM Labs compliance gate.
+          </span>
+          <span>
+            Routing reduces simple linkage; it does not erase public-chain history or guarantee anonymity. Funds are never pooled or commingled.
+          </span>
+        </div>
+      </footer>
 
       {/* Execution Modal */}
       <TransferExecutionModal
         open={execModalOpen}
         onClose={() => setExecModalOpen(false)}
         env={env}
-        tokenSymbol={selectedToken.symbol}
-        tokenDecimals={selectedToken.decimals}
+        tokenSymbol={modalTokenMeta.symbol}
+        tokenDecimals={modalTokenMeta.decimals}
         activeV2Transfer={activeV2Transfer}
         activeV1Transfer={activeV1Transfer}
         v1Stages={v1Stages}
@@ -1422,18 +1655,24 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
               </button>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Enter a temporary session key (kept strictly in browser memory, proxied only to official{" "}
-              <code>multihopper.com</code> / <code>devnet.multihopper.com</code> origins) or configure{" "}
-              <code>MULTIHOPPER_{env.toUpperCase()}_API_KEY</code> in server environment variables.
+              Enter a temporary {env.toUpperCase()} session key (isolated per cluster, kept strictly in browser memory, proxied only to{" "}
+              <code>{env === "mainnet" ? "multihopper.com" : "devnet.multihopper.com"}</code>) or configure{" "}
+              <code>MULTIHOPPER_{env.toUpperCase()}_API_KEY</code> on the server.
             </p>
             <div className="space-y-2">
               <label className="block text-xs text-slate-300">
-                Session API Key ({env === "devnet" ? "mh_test_..." : "mh_live_..."})
+                {env.toUpperCase()} Session API Key (
+                {env === "devnet" ? "mh_test_..." : "mh_live_..."})
               </label>
               <input
                 type="password"
-                value={sessionApiKey}
-                onChange={(e) => setSessionApiKey(e.target.value)}
+                value={activeSessionKey}
+                onChange={(e) =>
+                  setSessionApiKeys((prev) => ({
+                    ...prev,
+                    [env]: e.target.value,
+                  }))
+                }
                 placeholder={
                   env === "devnet" ? "mh_test_..." : "mh_live_..."
                 }
@@ -1450,10 +1689,12 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                 Open {env} Developer Dashboard →
               </a>
               <div className="flex gap-2">
-                {sessionApiKey && (
+                {activeSessionKey && (
                   <button
                     type="button"
-                    onClick={() => setSessionApiKey("")}
+                    onClick={() =>
+                      setSessionApiKeys((prev) => ({ ...prev, [env]: "" }))
+                    }
                     className="rounded-lg border border-borderSubtle px-3 py-1.5 text-slate-300 hover:text-white"
                   >
                     Clear
@@ -1475,7 +1716,7 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
         </div>
       )}
 
-      {/* Solana Wallet Standard Picker Modal */}
+      {/* Solana Wallet Picker Modal */}
       {walletModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-2xl border border-borderSubtle bg-surface p-5 space-y-4">
@@ -1491,6 +1732,12 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {walletConnectError && (
+              <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+                <span>{walletConnectError}</span>
+              </div>
+            )}
             {wallets.length === 0 ? (
               <div className="rounded-lg border border-borderSubtle bg-obsidian p-4 text-xs text-slate-400 space-y-2">
                 <p>
@@ -1507,13 +1754,17 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
                     key={w.adapter.name}
                     type="button"
                     onClick={async () => {
-                      select(w.adapter.name);
+                      setWalletConnectError(null);
                       try {
-                        await connect();
-                      } catch {
-                        // Adapter connect resolves after selection effect on some wallets
+                        await connect(w.adapter.name);
+                        setWalletModalOpen(false);
+                      } catch (err) {
+                        setWalletConnectError(
+                          err instanceof Error
+                            ? err.message
+                            : `Failed to connect ${w.adapter.name}`
+                        );
                       }
-                      setWalletModalOpen(false);
                     }}
                     className="flex w-full items-center justify-between rounded-xl border border-borderSubtle bg-obsidian px-4 py-3 text-left hover:border-emerald-500/50"
                   >
@@ -1532,11 +1783,16 @@ export function HopDeskApp({ env, onEnvChange }: HopDeskAppProps) {
               <button
                 type="button"
                 onClick={async () => {
+                  setWalletConnectError(null);
                   try {
-                    await connect();
+                    await connect(wallet.adapter.name);
                     setWalletModalOpen(false);
-                  } catch {
-                    // user rejected
+                  } catch (err) {
+                    setWalletConnectError(
+                      err instanceof Error
+                        ? err.message
+                        : `Failed to connect ${wallet.adapter.name}`
+                    );
                   }
                 }}
                 className="w-full rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500"

@@ -43,6 +43,7 @@ describe("MultiHopper HMAC-SHA256 webhook verification", () => {
       receivedAt: new Date().toISOString(),
       event: "transfer.completed",
       signatureValid: true,
+      source: "server_verified",
       payload: { id: 42 },
     });
     expect(getRecentWebhookEvents()).toHaveLength(1);

@@ -29,6 +29,7 @@ export interface LocalV2EstimateInput {
   solPriceUsd: number;
   hopCount: number;
   destinationCount: number;
+  revolverFragments?: number;
   samePayerAndRefund?: boolean;
   destinationsAlreadyScreened48h?: number;
   destinationsMissingAta?: number;
@@ -96,25 +97,43 @@ export function parseTokenAmountToRaw(input: string, decimals: number): bigint {
 /**
  * Format a base-unit BigInt (or numeric string) into a clean human-readable decimal string.
  */
+function parseRawToBigInt(raw: bigint | string | number): bigint {
+  if (typeof raw === "bigint") {
+    return raw;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) {
+      throw new Error(`Invalid raw numeric value: "${raw}"`);
+    }
+    return BigInt(Math.trunc(raw));
+  }
+  const trimmed = raw.trim();
+  if (/^-?\d+$/.test(trimmed)) {
+    return BigInt(trimmed);
+  }
+  throw new Error(`Invalid raw integer string: "${raw}"`);
+}
+
 export function formatRawTokenAmount(
   raw: bigint | string | number,
   decimals: number,
   maxFractionDigits = Math.min(decimals, 6)
 ): string {
-  const value = typeof raw === "bigint" ? raw : BigInt(Math.trunc(Number(raw)));
+  const value = parseRawToBigInt(raw);
   const negative = value < 0n;
   const abs = negative ? -value : value;
-  const divisor = pow10BigInt(decimals);
+  const safeDecimals = Math.max(0, Math.trunc(decimals));
+  const divisor = pow10BigInt(safeDecimals);
   const whole = abs / divisor;
   const frac = abs % divisor;
 
-  if (decimals === 0 || maxFractionDigits === 0) {
-    return `${negative ? "-" : ""}${whole.toString()}`;
+  const formattedWhole = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (safeDecimals === 0 || maxFractionDigits <= 0) {
+    return `${negative ? "-" : ""}${formattedWhole}`;
   }
 
-  const fracPadded = frac.toString().padStart(decimals, "0");
+  const fracPadded = frac.toString().padStart(safeDecimals, "0");
   const sliced = fracPadded.slice(0, maxFractionDigits).replace(/0+$/, "");
-  const formattedWhole = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return `${negative ? "-" : ""}${formattedWhole}${sliced ? `.${sliced}` : ""}`;
 }
 
@@ -257,11 +276,14 @@ export function simulateV1Estimate(
     destCount && destCount > 0 ? destCount * 2_150_000 + 2_500_000 : 0;
   const transactionFeesLamports = (effectiveHops + 3 + (destCount ?? 0)) * 7_500;
 
-  // Compliance screening on mainnet: 0.002 SOL per screened wallet (hops + origin/creator + destinations; + re-screen if > 6h)
-  const lateReScreenMultiplier = arrivalSeconds > 6 * 3600 ? 2 : 1;
+  // Compliance screening on mainnet: 0.002 SOL per screened wallet
+  // (every hop incl. recipient + sending wallet as origin & route creator + each destination;
+  //  plus a second screen for any payout running > 6h after start)
+  const isLatePayout = arrivalSeconds > 6 * 3600;
+  const lateReScreens = isLatePayout ? (destCount && destCount > 0 ? destCount : 1) : 0;
   const walletsScreened =
     env === "mainnet"
-      ? effectiveHops + 2 + (destCount ?? 0) * lateReScreenMultiplier
+      ? effectiveHops + 2 + (destCount ?? 0) + lateReScreens
       : 0;
   const screeningFeeLamports =
     walletsScreened * PROTOCOL_LIMITS.v1ScreeningFeePerWalletLamports;
@@ -272,7 +294,10 @@ export function simulateV1Estimate(
     Math.round(orchestratorRentLamports * 0.59) +
     Math.round(dispersionRentLamports * 0.85);
 
+  // Per official v1 docs: for native SOL, amountRaw already includes percentFee + totalFlatFeeLamports.
+  // For SPL tokens, totalFlatFeeLamports is a separate SOL outflow on top of rent and tx fees.
   const solUpFrontFromAmount = isNativeSol ? Number(amountRaw) : 0;
+  const separateFlatFeeSolLamports = isNativeSol ? 0 : totalFlatNumber;
   const requiredSolUpFrontLamports =
     solUpFrontFromAmount +
     routeInitRentLamports +
@@ -280,7 +305,7 @@ export function simulateV1Estimate(
     ataRentLamports +
     dispersionRentLamports +
     transactionFeesLamports +
-    totalFlatNumber +
+    separateFlatFeeSolLamports +
     screeningFeeLamports;
 
   const netCostLamports = Math.max(
@@ -369,8 +394,13 @@ export function simulateV2Estimate(
   const platformFee = (delivered * 50n) / TEN_THOUSAND;
   const integratorShare = platformFee / 2n;
 
-  const usdValueDelivered =
-    (Number(delivered) / 10 ** input.tokenDecimals) * input.tokenPriceUsd;
+  // Compute USD value using exact BigInt micros scale before converting to display number
+  const deliveredUsdMicros = computeUsdMicros(
+    delivered,
+    input.tokenDecimals,
+    input.tokenPriceUsd
+  );
+  const usdValueDelivered = Number(deliveredUsdMicros) / 1_000_000;
 
   // With 1 destination, the destination is the last hop -> intermediateHops = hopCount - 1.
   // With several destinations, every hop is intermediate.
@@ -390,8 +420,15 @@ export function simulateV2Estimate(
     )
   );
 
-  // Network fees: 7,000 lamports * (hops + payouts + 3 lifecycle txs) + ~0.0015 SOL per missing token ATA
-  const baseTxCount = input.hopCount + destCount + 3;
+  // Network fees: 7,000 lamports * (hops + payouts + 3 lifecycle txs) + ~0.0015 SOL per missing token ATA.
+  // When Revolver is enabled on a single destination, each fragment adds a payout transaction.
+  const payoutTxCount =
+    destCount === 1 &&
+    input.revolverFragments !== undefined &&
+    input.revolverFragments >= PROTOCOL_LIMITS.v2RevolverMinFragments
+      ? Math.min(PROTOCOL_LIMITS.v2RevolverMaxFragments, Math.trunc(input.revolverFragments))
+      : destCount;
+  const baseTxCount = input.hopCount + payoutTxCount + 3;
   const missingAtaLamports = isNativeSol
     ? 0n
     : BigInt((input.destinationsMissingAta ?? 0) * 1_500_000);

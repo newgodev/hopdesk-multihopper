@@ -31,10 +31,10 @@
 ### 1. Install & Run Locally
 
 ```bash
-npm install
+pnpm install        # or: npm install --legacy-peer-deps
 cp .env.example .env.local
 # Optional: add your free devnet key from https://devnet.multihopper.com/developer/dashboard
-npm run dev
+pnpm dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000). Without an API key configured, HopDesk starts transparently in **Simulation Mode** (using MultiHopper's exact documented on-chain fee schedules) so anyone can inspect routes and pricing immediately; adding a Devnet or Mainnet key activates live API execution.
@@ -42,10 +42,10 @@ Open [http://localhost:3000](http://localhost:3000). Without an API key configur
 ### 2. Run Full Verification Suite
 
 ```bash
-npm run typecheck   # Strict TypeScript check
-npm run lint        # Next.js ESLint check
-npm run test        # Vitest unit + integration tests (pricing, MH_018/019, HMAC, Solana tx order, API routes)
-npm run build       # Production Next.js build
+pnpm run typecheck  # Strict TypeScript check
+pnpm run lint       # Next.js ESLint check
+pnpm run test       # Vitest unit + integration tests (pricing, MH_018/019, HMAC, Solana tx order, API routes)
+pnpm run build      # Production Next.js build
 ```
 
 ### 3. Deploy Free ($0) to Vercel

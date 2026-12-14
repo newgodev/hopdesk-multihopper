@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   MultiHopperApiError,
   MultiHopperClient,
+  resolveServerApiKey,
 } from "@/lib/multihopper/client";
 import { SOLANA_NATIVE_MINT } from "@/lib/multihopper/constants";
 
@@ -110,5 +111,55 @@ describe("MultiHopperClient", () => {
     expect(
       () => new MultiHopperClient({ apiKey: "   ", env: "devnet" })
     ).toThrow(MultiHopperApiError);
+  });
+
+  it("isolates fallback MULTIHOPPER_API_KEY strictly to its configured MULTIHOPPER_ENV", () => {
+    const prevEnv = process.env.MULTIHOPPER_ENV;
+    const prevKey = process.env.MULTIHOPPER_API_KEY;
+    const prevDev = process.env.MULTIHOPPER_DEVNET_API_KEY;
+    const prevMain = process.env.MULTIHOPPER_MAINNET_API_KEY;
+    try {
+      delete process.env.MULTIHOPPER_DEVNET_API_KEY;
+      delete process.env.MULTIHOPPER_MAINNET_API_KEY;
+      process.env.MULTIHOPPER_ENV = "mainnet";
+      process.env.MULTIHOPPER_API_KEY = "mh_live_prod_only";
+
+      expect(resolveServerApiKey("mainnet")).toBe("mh_live_prod_only");
+      expect(resolveServerApiKey("devnet")).toBeNull();
+    } finally {
+      if (prevEnv === undefined) delete process.env.MULTIHOPPER_ENV;
+      else process.env.MULTIHOPPER_ENV = prevEnv;
+      if (prevKey === undefined) delete process.env.MULTIHOPPER_API_KEY;
+      else process.env.MULTIHOPPER_API_KEY = prevKey;
+      if (prevDev === undefined) delete process.env.MULTIHOPPER_DEVNET_API_KEY;
+      else process.env.MULTIHOPPER_DEVNET_API_KEY = prevDev;
+      if (prevMain === undefined) delete process.env.MULTIHOPPER_MAINNET_API_KEY;
+      else process.env.MULTIHOPPER_MAINNET_API_KEY = prevMain;
+    }
+  });
+
+  it("supports webhook CRUD and route template lookup endpoints with Idempotency-Key", async () => {
+    const mockFetch = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ items: [] }), { status: 200 })
+    );
+    const client = new MultiHopperClient({
+      apiKey: "mh_live_wh",
+      env: "mainnet",
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    await client.listWebhooks();
+    await client.registerWebhook({
+      url: "https://hopdesk.example.com/api/webhooks/multihopper",
+    });
+    await client.deleteWebhook(7);
+    await client.getRouteTemplate(5);
+
+    expect(mockFetch.mock.calls[0]![0]).toBe("https://multihopper.com/api/v1/webhooks");
+    expect(mockFetch.mock.calls[1]![1].method).toBe("POST");
+    expect(mockFetch.mock.calls[1]![1].headers["Idempotency-Key"]).toBeTruthy();
+    expect(mockFetch.mock.calls[2]![0]).toBe("https://multihopper.com/api/v1/webhooks/7");
+    expect(mockFetch.mock.calls[2]![1].method).toBe("DELETE");
+    expect(mockFetch.mock.calls[3]![0]).toBe("https://multihopper.com/api/v1/route-templates/5");
   });
 });

@@ -94,7 +94,7 @@ export function RouteTopologySvg({
   );
 
   return (
-    <div className="rounded-xl border border-borderSubtle bg-surface/90 p-4">
+    <div className="w-full min-w-0 overflow-hidden rounded-xl border border-borderSubtle bg-surface/90 p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
@@ -211,33 +211,35 @@ export function RouteTopologySvg({
                 fanCount === 1
                   ? [0]
                   : fanCount === 2
-                    ? [-34, 34]
+                    ? [-22, 22]
                     : fanCount === 3
-                      ? [-46, 0, 46]
-                      : [-54, -18, 18, 54];
+                      ? [-26, 0, 26]
+                      : [-30, -10, 10, 30];
               return offsets.map((dy, i) => (
-                <path
-                  key={`fan-${i}`}
-                  d={`M ${last.x + 32} ${last.y} C ${last.x + 70} ${last.y}, ${
-                    endX - 88
-                  } ${130 + dy}, ${endX - 48} ${130 + dy}`}
-                  stroke="#8b5cf6"
-                  strokeWidth="2"
-                  strokeDasharray="5 5"
-                  className="animate-flow-dash"
-                  fill="none"
-                  opacity="0.88"
-                />
+                <g key={`fan-${i}`}>
+                  <path
+                    d={`M ${last.x + 34} ${last.y} C ${last.x + 68} ${last.y}, ${
+                      endX - 86
+                    } ${130 + dy}, ${endX - 50} ${130 + dy}`}
+                    stroke="#8b5cf6"
+                    strokeWidth="2"
+                    strokeDasharray="5 5"
+                    className="animate-flow-dash"
+                    fill="none"
+                    opacity="0.88"
+                  />
+                  <circle cx={endX - 50} cy={130 + dy} r="2.6" fill="#a78bfa" />
+                </g>
               ));
             })()}
 
           {/* Node 1: Source Wallet */}
           <g transform={`translate(${startX}, 130)`}>
             <rect
-              x="-44"
-              y="-32"
-              width="88"
-              height="64"
+              x="-52"
+              y="-34"
+              width="104"
+              height="68"
               rx="10"
               fill="#0f1726"
               stroke="#10b981"
@@ -245,7 +247,7 @@ export function RouteTopologySvg({
             />
             <text
               x="0"
-              y="-8"
+              y="-10"
               textAnchor="middle"
               fill="#6ee7b7"
               fontSize="10"
@@ -256,17 +258,20 @@ export function RouteTopologySvg({
             </text>
             <text
               x="0"
-              y="10"
+              y="9"
               textAnchor="middle"
               fill="#f8fafc"
-              fontSize="11"
+              fontSize={amountDisplay.length > 10 ? "9" : "11"}
               fontFamily="monospace"
+              fontWeight="600"
             >
-              {amountDisplay}
+              {amountDisplay.length > 14
+                ? `${amountDisplay.slice(0, 13)}…`
+                : amountDisplay}
             </text>
             <text
               x="0"
-              y="23"
+              y="24"
               textAnchor="middle"
               fill="#94a3b8"
               fontSize="9"

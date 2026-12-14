@@ -1,10 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import {
   createClientOrError,
   handleApiError,
+  parseJsonObject,
   resolveRequestContext,
 } from "@/lib/server/route-helpers";
 import type { V1ConfirmBroadcastRequest } from "@/lib/multihopper/types";
+
+const confirmBroadcastSchema = z.object({
+  env: z.enum(["mainnet", "devnet"]).optional(),
+  routeInitSignatures: z.array(z.string().min(1)),
+  keeperFundingSignature: z.string().min(1).optional(),
+  orchestratorInitSignature: z.string().min(1).optional(),
+  sessionInitSignatures: z.array(z.string().min(1)).optional(),
+  dispersionInitSignatures: z.array(z.string().min(1)).optional(),
+});
 
 export async function POST(
   request: NextRequest,
@@ -12,15 +23,34 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await request.json()) as V1ConfirmBroadcastRequest;
-    const ctx = resolveRequestContext(request);
+    const rawBody = await parseJsonObject(request);
+    const bodyEnv = typeof rawBody.env === "string" ? rawBody.env : undefined;
+    const ctx = resolveRequestContext(request, bodyEnv);
     const clientOrErr = createClientOrError(ctx);
     if ("response" in clientOrErr) return clientOrErr.response;
+
+    const parsed = confirmBroadcastSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "BAD_REQUEST",
+            message: parsed.error.issues
+              .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+              .join("; "),
+          },
+        },
+        { status: 400 }
+      );
+    }
+
+    const { env: _unusedEnv, ...payload } = parsed.data;
+    void _unusedEnv;
 
     const idempotencyKey = request.headers.get("idempotency-key") || undefined;
     const confirmed = await clientOrErr.client.confirmBroadcastV1(
       id,
-      body,
+      payload as V1ConfirmBroadcastRequest,
       idempotencyKey
     );
 

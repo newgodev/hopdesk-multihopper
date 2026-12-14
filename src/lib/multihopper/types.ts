@@ -375,10 +375,20 @@ export interface TokenPreset {
   isNativeSol: boolean;
 }
 
+export interface MultiHopperWebhookEndpoint {
+  id: number;
+  url: string;
+  events: string[];
+  isActive?: boolean;
+  secret?: string;
+  createdAt?: string;
+}
+
 export interface WebhookEventRecord {
   id: string;
   receivedAt: string;
   event: string;
   signatureValid: boolean;
+  source: "server_verified" | "local_sandbox";
   payload: Record<string, unknown>;
 }

@@ -10,6 +10,7 @@ import {
 } from "@solana/web3.js";
 import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import {
+  buildV2OnePaymentBundle,
   buildV2OnePaymentTransaction,
   deserializeSolanaTx,
   executeV1PreparedBundle,
@@ -281,5 +282,67 @@ describe("Solana transaction helpers (v1 ordered bundle + v2 one-payment)", () =
       true
     );
     expect(new PublicKey(t22Tx.feePayer!).equals(payer)).toBe(true);
+
+    // Checked transfer bundle returns matching blockhash metadata and uses TransferChecked (4 account keys incl. mint)
+    const checkedBundle = await buildV2OnePaymentBundle({
+      transfer: splTransfer,
+      payer,
+      tokenProgramOverride: TOKEN_2022_PROGRAM_ID,
+      tokenDecimals: 6,
+      recentBlockhash: DUMMY_BLOCKHASH,
+      lastValidBlockHeight: 123_456,
+    });
+    expect(checkedBundle.blockhash).toBe(DUMMY_BLOCKHASH);
+    expect(checkedBundle.lastValidBlockHeight).toBe(123_456);
+    expect(checkedBundle.transaction.instructions[0]!.keys).toHaveLength(4);
+  });
+
+  it("emits an error stage event when a mid-bundle transaction fails on-chain", async () => {
+    const payer = Keypair.generate();
+    const events: Array<{ stage: string; status: string }> = [];
+    const preparedTxs: V1PreparedTxs = {
+      keeperFundingTx: makeBase64VersionedTx(payer),
+      routeInitTxs: [],
+      orchestratorInitTx: null,
+      sessionInitTxs: [],
+      dispersionInitTxs: [],
+      recentBlockhash: DUMMY_BLOCKHASH,
+      lastValidBlockHeight: 999_999,
+      resume: {
+        routeAlreadyDeployed: true,
+        existingHopCount: 3,
+        totalHops: 3,
+        orchestratorAlreadyInitialized: true,
+        completedStepIndices: [0, 1, 2],
+        totalSteps: 3,
+        keeperAlreadyFunded: false,
+        dispersion: null,
+        nothingToDo: false,
+      },
+    };
+    const fakeConnection = {
+      sendRawTransaction: vi.fn().mockResolvedValue("sig_fail"),
+      confirmTransaction: vi
+        .fn()
+        .mockResolvedValue({ value: { err: { InstructionError: [0, "Custom"] } } }),
+    } as unknown as Connection;
+    const signTransaction = vi.fn().mockImplementation(async (tx) => {
+      if (tx instanceof VersionedTransaction) tx.sign([payer]);
+      return tx;
+    });
+
+    await expect(
+      executeV1PreparedBundle({
+        preparedTxs,
+        connection: fakeConnection,
+        signTransaction,
+        confirmBroadcast: vi.fn(),
+        onProgress: (ev) => events.push({ stage: ev.stage, status: ev.status }),
+      })
+    ).rejects.toThrow(/On-chain transaction failed/);
+
+    expect(
+      events.some((e) => e.stage === "keeper_funding" && e.status === "error")
+    ).toBe(true);
   });
 });

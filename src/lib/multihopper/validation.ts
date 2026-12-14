@@ -165,6 +165,26 @@ export function validateCustomRoute(
     }
   });
 
+  if (mode === "single" && input.recipientWallet?.trim()) {
+    const recipientAddr = input.recipientWallet.trim();
+    const recCheck = validateSolanaAddress(recipientAddr);
+    if (!recCheck.valid) {
+      errors.push(`recipientWallet: ${recCheck.error}`);
+    } else {
+      if (!recCheck.onCurve) {
+        errors.push(
+          "recipientWallet: must be a regular on-curve wallet (not a PDA/program), because the route ends on it."
+        );
+      }
+      if (RESERVED_PROTOCOL_ADDRESSES.has(recipientAddr)) {
+        errors.push("recipientWallet: protocol program address cannot be the recipient.");
+      }
+      if (input.sourceOwner && recipientAddr === input.sourceOwner.trim()) {
+        errors.push("recipientWallet: cannot be identical to sourceOwner.");
+      }
+    }
+  }
+
   if (totalWaitSeconds > PROTOCOL_LIMITS.maxArrivalSeconds) {
     errors.push(
       `Total route wait time (${totalWaitSeconds}s) exceeds maximum 30 days (${PROTOCOL_LIMITS.maxArrivalSeconds}s).`
@@ -204,6 +224,7 @@ export function parseBatchDestinationsCsv(
     maxDestinations: number;
     isNativeSol: boolean;
     minSolRentLamports?: number;
+    feeMode?: "v1" | "v2";
   }
 ): ParsedBatchResult {
   const lines = rawText
@@ -263,12 +284,17 @@ export function parseBatchDestinationsCsv(
       const minRent = BigInt(
         options.minSolRentLamports ?? PROTOCOL_LIMITS.solRentExemptFallbackLamports
       );
-      // After 0.5% fee, ensure net payout still clears rent-exempt minimum to avoid MH_017
-      const approxNet = (amountRaw * 9950n) / 10000n;
-      if (approxNet < minRent) {
+      // In v2, destination amounts are net delivered (fees are added on top by payer).
+      // In v1, fees come out of amountRaw, so estimate post-0.5% net payout to guard against MH_017.
+      const effectiveReceived =
+        options.feeMode === "v2" ? amountRaw : (amountRaw * 9950n) / 10000n;
+      if (effectiveReceived < minRent) {
         errors.push(
-          `Line ${index + 1}: SOL share (${amountStr} SOL) is below rent-exempt minimum after fees (risk of MH_017).`
+          `Line ${index + 1}: SOL share (${amountStr} SOL) is below the ${minRent.toString()}-lamport rent-exempt minimum${
+            options.feeMode === "v2" ? "" : " after fees (risk of MH_017)"
+          }.`
         );
+        return;
       }
     }
 
