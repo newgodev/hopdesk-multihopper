@@ -1,0 +1,93 @@
+import crypto from "crypto";
+import { NextRequest, NextResponse } from "next/server";
+import {
+  getRecentWebhookEvents,
+  recordWebhookEvent,
+  verifyMultiHopperSignature,
+} from "@/lib/multihopper/webhook";
+
+export async function GET() {
+  return NextResponse.json({
+    ok: true,
+    secretConfigured: Boolean(process.env.MULTIHOPPER_WEBHOOK_SECRET?.trim()),
+    events: getRecentWebhookEvents(),
+  });
+}
+
+export async function POST(request: NextRequest) {
+  const rawBody = await request.text();
+  const signature = request.headers.get("x-multihopper-signature");
+  const serverSecret = process.env.MULTIHOPPER_WEBHOOK_SECRET?.trim() || null;
+
+  // Allow local interactive testing ONLY if no server secret is set AND caller explicitly sends x-hopdesk-test-secret
+  const testSecret = !serverSecret
+    ? request.headers.get("x-hopdesk-test-secret")?.trim() || null
+    : null;
+  const effectiveSecret = serverSecret ?? testSecret;
+
+  if (!effectiveSecret) {
+    return NextResponse.json(
+      {
+        error: {
+          code: "WEBHOOK_SECRET_NOT_CONFIGURED",
+          message:
+            "Set MULTIHOPPER_WEBHOOK_SECRET on the server to verify live MultiHopper webhook deliveries.",
+        },
+      },
+      { status: 503 }
+    );
+  }
+
+  const isValid = verifyMultiHopperSignature(
+    rawBody,
+    signature,
+    effectiveSecret
+  );
+
+  if (!isValid) {
+    return NextResponse.json(
+      {
+        error: {
+          code: "INVALID_SIGNATURE",
+          message: "x-multihopper-signature HMAC-SHA256 verification failed.",
+        },
+      },
+      { status: 401 }
+    );
+  }
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return NextResponse.json(
+      {
+        error: {
+          code: "INVALID_JSON",
+          message: "Webhook body must be valid JSON.",
+        },
+      },
+      { status: 400 }
+    );
+  }
+
+  const eventName =
+    typeof payload.event === "string"
+      ? payload.event
+      : typeof payload.type === "string"
+        ? payload.type
+        : typeof payload.status === "string"
+          ? `solana_transfer.${payload.status}`
+          : "unknown";
+
+  const record = {
+    id: crypto.randomUUID(),
+    receivedAt: new Date().toISOString(),
+    event: eventName,
+    signatureValid: true,
+    payload,
+  };
+  recordWebhookEvent(record);
+
+  return NextResponse.json({ received: true, id: record.id, event: eventName });
+}
